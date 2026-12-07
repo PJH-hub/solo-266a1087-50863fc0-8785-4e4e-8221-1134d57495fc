@@ -256,11 +256,16 @@ def _recommend(candidates: list[Candidate]) -> Candidate:
 
 
 def _best_diagnostic_t2(cfg: TrialConfig) -> Candidate:
-    """无解时选一次“违规程度最小”的试配时刻（平局取最早），用于定位超时帧。"""
-    def score(c: Candidate) -> tuple[Fraction, int]:
+    """无解时选一次“违规程度最小”的试配时刻（平局取最早），用于定位超时帧。
+
+    先最小化第二口窗超量，再最小化端到端超时量。这样当两口都能在窗内发完、
+    只是端到端时限不够时，附带的诊断演练会选一个“两跳均已实发但迟到”的
+    时刻，而不是一个连窗都赶不上的时刻，便于页面直接核对实发时序。
+    """
+    def score(c: Candidate) -> tuple[Fraction, Fraction, int]:
         win_over = max(Fraction(0), c.ctrl2_end - c.window_end)
         dl_over = max(Fraction(0), c.ctrl2_end - cfg.deadline)
-        return (max(win_over, dl_over), c.t2)
+        return (win_over, dl_over, c.t2)
 
     return min((evaluate_t2(cfg, t) for t in _scan_t2(cfg)), key=score)
 
@@ -447,6 +452,10 @@ def rehearse_port(cfg: TrialConfig, port: int, t2: int) -> dict[str, Any]:
         ctrl_id = "CTRL@P1"
         ctrl_name = "周期控制帧·第一口（交换机1 出口）"
         window_label = "第一口控制窗"
+        received = True
+        # 第一口自身窗内发不完整帧时，按规则不发出。
+        sent = ctrl_end <= Fraction(ws + width)
+        actual_status = "sent" if sent else "blocked_window"
     else:
         rate = cfg.rate2
         ws, width = t2, cfg.w2_width
@@ -457,22 +466,31 @@ def rehearse_port(cfg: TrialConfig, port: int, t2: int) -> dict[str, Any]:
         ctrl_id = "CTRL@P2"
         ctrl_name = "周期控制帧·第二口（交换机2 出口）"
         window_label = "第二口控制窗"
+        # 第一口未发出 → 第二口根本收不到该控制帧；收到了但赶不上本口
+        # 窗尾 → 同样不发出。
+        received = cfg.d_ctrl1 <= cfg.w1_width
+        sent = received and cand.window_ok
+        actual_status = ("not_received" if not received
+                         else ("sent" if sent else "blocked_window"))
 
     ordinary = schedule_ordinary(builtin_jobs(port), ws, width, rate,
                                 horizon=cfg.period)
-    sent = [r for r in ordinary if r["status"] == "sent"]
+    sent_ordinary = [r for r in ordinary if r["status"] == "sent"]
     # 统计仅用于页面汇总；可行性判定全部基于 Fraction 精确值。
-    wait_values = [float(r["wait_us"]) for r in sent if r["wait_us"] is not None]
+    wait_values = [float(r["wait_us"]) for r in sent_ordinary
+                   if r["wait_us"] is not None]
     stats = {
         "total": len(ordinary),
-        "sent": len(sent),
-        "deferred": len(ordinary) - len(sent),
+        "sent": len(sent_ordinary),
+        "deferred": len(ordinary) - len(sent_ordinary),
         "max_wait_us": round(max(wait_values), 6) if wait_values else 0,
         "avg_wait_us": round(sum(wait_values) / len(wait_values), 6)
         if wait_values else 0,
         "total_wait_us": round(sum(wait_values), 6),
     }
 
+    actual_start = ctrl_start if sent else None
+    actual_end = ctrl_end if sent else None
     control = {
         "id": ctrl_id,
         "name": ctrl_name,
@@ -482,22 +500,35 @@ def rehearse_port(cfg: TrialConfig, port: int, t2: int) -> dict[str, Any]:
         "window_start_us": ws,
         "window_end_us": ws + width,
         "window_width_us": width,
+        # 试算字段（沿用原含义）：模型求得的发送起止，即使超窗也保留。
         "tx_start_us": _num(ctrl_start),
         "tx_end_us": _num(ctrl_end),
         "window_slack_us": _num(Fraction(ws + width) - ctrl_end),
         "fits_window": ctrl_end <= Fraction(ws + width),
+        # 实发字段：赶不上窗尾/未收到时没有实际发送区间。
+        "status": actual_status,
+        "received": received,
+        "sent": sent,
+        "actual_tx_start_us": _num(actual_start) if actual_start is not None else None,
+        "actual_tx_end_us": _num(actual_end) if actual_end is not None else None,
+        "deadline_exceeded": bool(sent and ctrl_end > cfg.deadline),
+        "window_miss_us": _num(max(Fraction(0), ctrl_end - Fraction(ws + width))),
     }
 
     # 统一时间轴片段（供前端甘特图），按开始时间排序。
+    # 控制帧只在真正发出时绘制实发条；未发出/未收到由控制字段说明。
     segments: list[dict[str, Any]] = [
         {"kind": "window", "start_us": ws, "end_us": ws + width,
          "label": window_label},
-        {"kind": "control", "start_us": control["tx_start_us"],
-         "end_us": control["tx_end_us"],
-         **{k: control[k] for k in (
-             "id", "name", "tx_start_us", "tx_end_us", "duration_us",
-             "fits_window")}},
     ]
+    if sent:
+        segments.append({
+            "kind": "control", "start_us": _num(actual_start),
+            "end_us": _num(actual_end),
+            **{k: control[k] for k in (
+                "id", "name", "tx_start_us", "tx_end_us", "duration_us",
+                "fits_window")}},
+        )
     for r in ordinary:
         if r["status"] == "sent":
             segments.append({
@@ -530,8 +561,10 @@ def diagnose_failure(cfg: TrialConfig, t2_trial: int | None = None
                      ) -> dict[str, Any]:
     """构造“一次试配中超时的控制帧”诊断。
 
-    优先报告根因：第一口窗宽不足以发完控制帧；否则选违规最小的 t2 试配，
-    报告第二口控制帧相对窗尾/时限的超时量。
+    优先报告根因：第一口窗宽不足以发完控制帧；否则选一次违规最小的 t2 试配，
+    报告第二口控制帧相对窗尾/时限的超时量。试算字段（trial_t2_us、
+    actual_start_us、actual_end_us 等）沿用原含义（模型求得的发送起止），
+    另用 sent/hop1_sent/hop2_received/hop2_sent 与 *_sent_* 字段说明实发情况。
     """
     # 1) 第一口自身窗宽不足 —— 任何 t2 都无解，根因在第一跳。
     if cfg.d_ctrl1 > cfg.w1_width:
@@ -550,6 +583,7 @@ def diagnose_failure(cfg: TrialConfig, t2_trial: int | None = None
                 f"{cfg.w1_width} us；即使从窗起点 {cfg.w1_start} us 立即发送，"
                 f"也要到 {_num(c1_end)} us 才发完，超出窗尾 "
                 f"{cfg.w1_end} us 共 {_num(over)} us。"
+                "按规则第一口本口控制帧不发出，第二口也就收不到该帧，"
                 "第二口开窗时刻无法补救第一跳。"
             ),
             "limit_name": "第一口控制窗尾",
@@ -558,6 +592,13 @@ def diagnose_failure(cfg: TrialConfig, t2_trial: int | None = None
             "overrun_us": _num(over),
             "reasons": ["第一口控制窗内无法发完整帧"],
             "suggestion": "加大第一口控制窗宽，或提高第一口速率 / 减小控制帧长。",
+            "sent": False,
+            "hop1_sent": False,
+            "hop2_received": False,
+            "hop2_sent": False,
+            "send_status": "hop1_blocked",
+            "actual_tx_start_us": None,
+            "actual_tx_end_us": None,
         }
 
     # 2) 第一跳 OK，问题在第二口：取违规最小的一次整数试配。
@@ -565,35 +606,46 @@ def diagnose_failure(cfg: TrialConfig, t2_trial: int | None = None
         else _best_diagnostic_t2(cfg)
     win_over = max(Fraction(0), cand.ctrl2_end - cand.window_end)
     dl_over = max(Fraction(0), cand.ctrl2_end - cfg.deadline)
+    hop2_sent = cand.window_ok
     reasons: list[str] = []
     if win_over > 0:
-        reasons.append("第二口控制窗内无法发完整帧")
-    if dl_over > 0:
-        reasons.append("超过端到端时限")
-    limit_name = " / ".join(
-        [n for n, v in (("第二口窗尾", win_over), ("端到端时限", dl_over))
-         if v > 0]
-    ) or "第二口约束"
-    parts = [
-        f"在试配的第二口开窗时刻 t2={cand.t2} us（窗 "
-        f"[{_num(cand.window_start)}, {_num(cand.window_end)}] us）下，"
-        f"控制帧于 {_num(cand.ctrl2_start)} us 开始、"
-        f"{_num(cand.ctrl2_end)} us 发完（串行 {_num(cfg.d_ctrl2)} us；"
-        f"第一口 {_num(cfg.ctrl1_end)} us 发全，加转发时延 "
-        f"{_num(cfg.fwd_delay)} us，第二口 {_num(cfg.ctrl2_ready)} us 就绪）。"
-    ]
-    if win_over > 0:
-        parts.append(
-            f"相对第二口窗尾 {_num(cand.window_end)} us 超时 "
-            f"{_num(win_over)} us。"
-        )
-    if dl_over > 0:
-        parts.append(
-            f"相对端到端时限 {_num(cfg.deadline)} us 超时 "
-            f"{_num(dl_over)} us。"
-        )
+        reasons.append("第二口控制帧赶不上本口窗尾，未发出")
+    if hop2_sent and dl_over > 0:
+        reasons.append("两口均已在各自窗内发完，但超过端到端时限")
     if not reasons:
         reasons = ["该时刻本身满足约束（请改用求解结果）"]
+
+    if win_over > 0:
+        timeout_kind = ("control_window_or_deadline" if dl_over > 0
+                        else "control_window")
+        limit_name = "第二口窗尾"
+        parts = [
+            f"在试配的第二口开窗时刻 t2={cand.t2} us（窗 "
+            f"[{_num(cand.window_start)}, {_num(cand.window_end)}] us）下，"
+            f"第一口控制帧已于 {_num(cfg.ctrl1_end)} us 发全（加转发时延 "
+            f"{_num(cfg.fwd_delay)} us，第二口 {_num(cfg.ctrl2_ready)} us "
+            f"就绪）；第二口控制帧最早 {_num(cand.ctrl2_start)} us 可发，"
+            f"若照试算发出，要到 {_num(cand.ctrl2_end)} us 才发完"
+            f"（串行 {_num(cfg.d_ctrl2)} us）。"
+            f"相对第二口窗尾 {_num(cand.window_end)} us 超出 "
+            f"{_num(win_over)} us，按“赶不上本口窗尾就不发”的规则，"
+            "第二口本次未发出该控制帧。"
+        ]
+        if dl_over > 0:
+            parts.append(f"该试算时刻同时相对端到端时限 "
+                         f"{_num(cfg.deadline)} us 超出 {_num(dl_over)} us。")
+    else:
+        timeout_kind = "deadline"
+        limit_name = "端到端时限"
+        parts = [
+            f"在试配的第二口开窗时刻 t2={cand.t2} us（窗 "
+            f"[{_num(cand.window_start)}, {_num(cand.window_end)}] us）下，"
+            f"第一口控制帧于 {_num(cand.ctrl2_start - cfg.fwd_delay)} us 发完，"
+            f"第二口控制帧于 {_num(cand.ctrl2_start)} us 开始、"
+            f"{_num(cand.ctrl2_end)} us 发完；两口均赶在各自窗尾内发完。"
+            f"但相对端到端时限 {_num(cfg.deadline)} us 仍超时 "
+            f"{_num(dl_over)} us。"
+        ]
 
     suggestions: list[str] = []
     if cfg.d_ctrl2 > cfg.w2_width:
@@ -609,12 +661,18 @@ def diagnose_failure(cfg: TrialConfig, t2_trial: int | None = None
             f"减小控制帧长或缩短第一口窗起点/窗宽")
     if win_over > 0 and cfg.d_ctrl2 <= cfg.w2_width:
         suggestions.append("尝试把第二口开窗时刻后移，使控制帧到达时窗已开足")
+    if hop2_sent and dl_over > 0 and cfg.ctrl2_ready + cfg.d_ctrl2 <= cfg.deadline:
+        suggestions.append(
+            f"该时刻两跳都已在窗内发完，只是迟到：把第二口开窗时刻前移"
+            f"（越早开窗，控制帧越早发完；最早可于 "
+            f"{_num(cfg.ctrl2_ready)} us 就绪，"
+            f"{_num(cfg.ctrl2_ready + cfg.d_ctrl2)} us 发完）")
 
     return {
         "frame_id": "CTRL@P2",
         "frame_name": "周期控制帧（第二口 / 第二台交换机出口）",
         "hop": 2,
-        "timeout_kind": "control_window_or_deadline",
+        "timeout_kind": timeout_kind,
         "trial_t2_us": cand.t2,
         "detail": "".join(parts),
         "limit_name": limit_name,
@@ -627,6 +685,14 @@ def diagnose_failure(cfg: TrialConfig, t2_trial: int | None = None
         "overrun_us": _num(max(win_over, dl_over)),
         "reasons": reasons,
         "suggestion": "；".join(suggestions) or "调整窗宽、速率或时限后重新试配。",
+        "sent": hop2_sent,
+        "hop1_sent": True,
+        "hop2_received": True,
+        "hop2_sent": hop2_sent,
+        "send_status": "sent" if hop2_sent else "blocked_window",
+        # 实发区间：赶不上窗尾时不发出，故为 None。
+        "actual_tx_start_us": _num(cand.ctrl2_start) if hop2_sent else None,
+        "actual_tx_end_us": _num(cand.ctrl2_end) if hop2_sent else None,
     }
 
 
@@ -636,6 +702,17 @@ def diagnose_failure(cfg: TrialConfig, t2_trial: int | None = None
 
 
 def _chain_summary(cfg: TrialConfig, cand: Candidate) -> dict[str, Any]:
+    hop1_sent = cfg.d_ctrl1 <= cfg.w1_width
+    hop2_received = hop1_sent
+    hop2_sent = hop2_received and cand.window_ok
+    if not hop1_sent:
+        fail_mode = "hop1_blocked"
+    elif not hop2_sent:
+        fail_mode = "hop2_blocked"
+    elif cand.deadline_ok:
+        fail_mode = "ok"
+    else:
+        fail_mode = "late"
     return {
         "period_us": cfg.period,
         "hop1": {
@@ -648,11 +725,15 @@ def _chain_summary(cfg: TrialConfig, cand: Candidate) -> dict[str, Any]:
             "control_duration_us": _num(cfg.d_ctrl1),
             "window_slack_us": _num(Fraction(cfg.w1_width) - cfg.d_ctrl1),
             "fits_window": cfg.d_ctrl1 <= cfg.w1_width,
+            "sent": hop1_sent,
+            "actual_tx_start_us": cfg.w1_start if hop1_sent else None,
+            "actual_tx_end_us": _num(cfg.ctrl1_end) if hop1_sent else None,
         },
         "between_hops": {
             "store_forward": "第一口控制帧发全后下一跳才开始",
             "fwd_delay_us": _num(cfg.fwd_delay),
             "port2_ready_us": _num(cfg.ctrl2_ready),
+            "received": hop2_received,
         },
         "hop2": {
             "port": 2,
@@ -668,10 +749,22 @@ def _chain_summary(cfg: TrialConfig, cand: Candidate) -> dict[str, Any]:
             "deadline_slack_us": _num(cand.deadline_slack),
             "fits_window": cand.window_ok,
             "meets_deadline": cand.deadline_ok,
+            "received": hop2_received,
+            "sent": hop2_sent,
+            "actual_tx_start_us": _num(cand.ctrl2_start) if hop2_sent else None,
+            "actual_tx_end_us": _num(cand.ctrl2_end) if hop2_sent else None,
         },
+        # 试算的端到端完成时刻（沿用原含义：模型求得的发完时刻，不论是否实发）。
         "e2e_completion_us": _num(cand.ctrl2_end),
         "e2e_deadline_us": _num(cfg.deadline),
         "e2e_slack_us": _num(cand.deadline_slack),
+        # 实发视角：只有两跳都真正发出才有实际完成时刻。
+        "ctrl_sent": hop1_sent and hop2_sent,
+        "hop1_sent": hop1_sent,
+        "hop2_received": hop2_received,
+        "hop2_sent": hop2_sent,
+        "actual_completion_us": _num(cand.ctrl2_end) if hop2_sent else None,
+        "fail_mode": fail_mode,
     }
 
 

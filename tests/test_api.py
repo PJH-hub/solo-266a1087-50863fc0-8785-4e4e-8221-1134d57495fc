@@ -65,6 +65,31 @@ class ApiTests(unittest.TestCase):
         sim = resp.get_json()["simulation"]
         self.assertTrue(sim["feasible"])
         self.assertIsNone(sim["failure"])
+        self.assertTrue(sim["chain"]["hop2"]["sent"])
+        self.assertEqual(sim["chain"]["fail_mode"], "ok")
+
+    def test_simulate_blocked_hop2_reports_actual_status(self):
+        resp = self.client.post("/api/simulate", json=dict(DEFAULT_CONFIG, t2_us=142))
+        sim = resp.get_json()["simulation"]
+        self.assertFalse(sim["chain"]["hop2"]["sent"])
+        self.assertIsNone(sim["chain"]["hop2"]["actual_tx_end_us"])
+        self.assertEqual(sim["failure"]["send_status"], "blocked_window")
+        # 诊断卡的试算字段沿用原含义（控制帧若发出会在 202.48 发完）；
+        # 实发字段为 None（未发出）。
+        self.assertAlmostEqual(sim["failure"]["actual_end_us"], 202.48, places=6)
+        self.assertIsNone(sim["failure"]["actual_tx_end_us"])
+        self.assertAlmostEqual(sim["failure"]["window_overrun_us"], 0.48, places=6)
+
+    def test_simulate_late_both_hops_sent(self):
+        resp = self.client.post("/api/simulate", json=dict(DEFAULT_CONFIG, t2_us=240))
+        sim = resp.get_json()["simulation"]
+        self.assertFalse(sim["feasible"])
+        self.assertTrue(sim["chain"]["hop1"]["sent"])
+        self.assertTrue(sim["chain"]["hop2"]["sent"])
+        self.assertEqual(sim["failure"]["timeout_kind"], "deadline")
+        self.assertEqual(sim["failure"]["window_overrun_us"], 0)
+        self.assertGreater(sim["failure"]["deadline_overrun_us"], 0)
+        self.assertAlmostEqual(sim["chain"]["actual_completion_us"], 250.24)
 
     def test_solve_no_solution_returns_diagnosis(self):
         resp = self.client.post("/api/solve", json=dict(DEFAULT_CONFIG, deadline_us=190))
@@ -73,6 +98,9 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(r["feasible_count"], 0)
         self.assertEqual(r["failure"]["frame_id"], "CTRL@P2")
         self.assertGreater(r["failure"]["deadline_overrun_us"], 0)
+        # 附带的诊断演练：两口都实发，仅迟到
+        self.assertEqual(r["failure"]["trial_t2_us"], 143)
+        self.assertTrue(r["rehearsal"]["chain"]["hop2"]["sent"])
 
     def test_validation_error_400(self):
         bad = dict(DEFAULT_CONFIG, w1_start_us=990, w1_width_us=40)

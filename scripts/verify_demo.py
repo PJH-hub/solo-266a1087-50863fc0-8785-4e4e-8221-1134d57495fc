@@ -55,16 +55,24 @@ def print_config(cfg):
 def print_chain(sim, title):
     c = sim["chain"]
     h1, h2 = c["hop1"], c["hop2"]
-    print(f"\n【{title}】 t2={sim['t2_us']} us  feasible={sim['feasible']}")
-    print("  两跳控制帧时序（同一 CTRL 帧，存储转发）：")
+    print(f"\n【{title}】 t2={sim['t2_us']} us  feasible={sim['feasible']}  "
+          f"fail_mode={c['fail_mode']}")
+    print("  两跳控制帧实发时序（同一 CTRL 帧，存储转发；赶不上本口窗尾不发）：")
+    def tx(h):
+        return (f"{fmt(h['actual_tx_start_us']):>7} -> {fmt(h['actual_tx_end_us']):>7}"
+                if h["sent"] else "        未发出（无实发区间）")
     print(f"    第一口  窗[{h1['window_start_us']:>4},{h1['window_end_us']:>4}]  "
-          f"发帧[{fmt(h1['control_tx_start_us']):>7} -> {fmt(h1['control_tx_end_us']):>7}]  "
-          f"窗余量 {fmt(h1['window_slack_us']):>6} us  fit={h1['fits_window']}")
+          f"实发[{tx(h1)}]  "
+          f"试算[{fmt(h1['control_tx_start_us']):>7} -> {fmt(h1['control_tx_end_us']):>7}]  "
+          f"窗余量 {fmt(h1['window_slack_us']):>6} us  sent={h1['sent']}")
     print(f"    第二口  窗[{h2['window_start_us']:>4},{h2['window_end_us']:>4}]  "
-          f"发帧[{fmt(h2['control_tx_start_us']):>7} -> {fmt(h2['control_tx_end_us']):>7}]  "
-          f"窗余量 {fmt(h2['window_slack_us']):>6} us  fit={h2['fits_window']}")
-    print(f"    端到端完成 {fmt(c['e2e_completion_us'])} us / 时限 {fmt(c['e2e_deadline_us'])} us "
-          f"（余量 {fmt(c['e2e_slack_us'])} us）  deadline={h2['meets_deadline']}")
+          f"实发[{tx(h2)}]  "
+          f"试算[{fmt(h2['control_tx_start_us']):>7} -> {fmt(h2['control_tx_end_us']):>7}]  "
+          f"窗余量 {fmt(h2['window_slack_us']):>6} us  "
+          f"received={h2['received']} sent={h2['sent']}")
+    print(f"    试算端到端完成 {fmt(c['e2e_completion_us'])} us / 时限 "
+          f"{fmt(c['e2e_deadline_us'])} us（余量 {fmt(c['e2e_slack_us'])} us）  "
+          f"实发完成={fmt(c['actual_completion_us'])} us")
     print("  检查项：" + "  ".join(
         f"{k}={'PASS' if v else 'FAIL'}" for k, v in sim["checks"].items()))
 
@@ -142,17 +150,50 @@ def main() -> int:
     print("无解场景 A：端到端时限收紧到 190 us（最早完成 202.48）")
     ra = solve(parse_config({**DEFAULT_CONFIG, "deadline_us": 190}))
     assert ra["feasible_count"] == 0 and ra["failure"]["frame_id"] == "CTRL@P2"
+    assert ra["failure"]["timeout_kind"] == "deadline"
+    assert ra["failure"]["trial_t2_us"] == 143
+    assert ra["failure"]["sent"] and ra["failure"]["window_overrun_us"] == 0
+    assert ra["rehearsal"]["chain"]["fail_mode"] == "late"
+    assert ra["rehearsal"]["chain"]["hop2"]["sent"]
     print_failure(ra["failure"])
 
     print("\n无解场景 B：第一口窗宽 8 us < 控制帧时长 10.24 us")
     rb = solve(parse_config({**DEFAULT_CONFIG, "w1_width_us": 8}))
     assert rb["feasible_count"] == 0 and rb["failure"]["frame_id"] == "CTRL@P1"
+    ramp = rb["rehearsal"]
+    assert ramp["chain"]["fail_mode"] == "hop1_blocked"
+    assert not ramp["chain"]["hop1"]["sent"]
+    assert not ramp["chain"]["hop2"]["received"]
+    assert ramp["ports"][1]["control"]["status"] == "not_received"
     print_failure(rb["failure"])
 
     print("\n无解场景 C：第二口窗宽 8 us < 控制帧时长 10.24 us")
     rc = solve(parse_config({**DEFAULT_CONFIG, "w2_width_us": 8}))
     assert rc["feasible_count"] == 0 and rc["failure"]["frame_id"] == "CTRL@P2"
+    assert rc["failure"]["send_status"] == "blocked_window"
+    assert rc["failure"]["hop2_received"] and not rc["failure"]["hop2_sent"]
     print_failure(rc["failure"])
+
+    # ---- 断言 3b：帧已发完但迟到（两跳实发时序保留，只报超时） ----
+    print("\n" + "-" * 78)
+    print("迟到场景 D：t2=240，两跳都在窗内发完但超过端到端时限")
+    late = simulate(cfg, 240)
+    print_chain(late, "两跳实发但迟到 t2=240")
+    print_failure(late["failure"])
+    assert not late["feasible"]
+    assert late["chain"]["fail_mode"] == "late"
+    assert late["chain"]["hop1"]["sent"] and late["chain"]["hop2"]["sent"]
+    assert abs(late["chain"]["actual_completion_us"] - 250.24) < 1e-9
+    assert late["failure"]["timeout_kind"] == "deadline"
+    assert late["failure"]["window_overrun_us"] == 0
+    assert late["failure"]["deadline_overrun_us"] > 0
+    # 第一口拦帧：t2=142 第二口未发出，实发区间为空
+    blocked = simulate(cfg, 142)
+    assert not blocked["chain"]["hop2"]["sent"]
+    assert blocked["chain"]["hop2"]["actual_tx_end_us"] is None
+    kinds2 = [s["kind"] for s in blocked["ports"][1]["segments"]]
+    assert "control" not in kinds2
+    print("[ASSERT] 第一口拦帧/第二口拦帧/两跳实发但迟到三态与实发时序规则 —— PASS")
 
     # ---- 断言 4：普通帧规则不变量（推荐演练） ----
     for p in rec_sim["ports"]:

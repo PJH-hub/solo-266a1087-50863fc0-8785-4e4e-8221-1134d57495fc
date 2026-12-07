@@ -172,7 +172,19 @@ class DiagnosisTests(unittest.TestCase):
         f = r["failure"]
         self.assertEqual(f["frame_id"], "CTRL@P2")
         self.assertGreater(f["deadline_overrun_us"], 0)
-        self.assertEqual(f["trial_t2_us"], 130)  # 窗/时限违规最小的试配
+        # 诊断试配优先选“两口都能在窗内发完、只是迟到”的时刻（143，窗尾 203），
+        # 而不是永远赶不上窗尾的 130；这样附带的演练能直接核对两跳实发时序。
+        self.assertEqual(f["trial_t2_us"], 143)
+        self.assertEqual(f["timeout_kind"], "deadline")
+        self.assertTrue(f["sent"])
+        self.assertEqual(f["window_overrun_us"], 0)
+        cand = evaluate_t2(cfg, 143)
+        self.assertEqual(f["deadline_overrun_us"],
+                         float(cand.ctrl2_end - cfg.deadline))
+        sim = r["rehearsal"]
+        self.assertEqual(sim["chain"]["fail_mode"], "late")
+        self.assertTrue(sim["chain"]["hop1"]["sent"])
+        self.assertTrue(sim["chain"]["hop2"]["sent"])
 
     def test_second_window_too_narrow_names_ctrl_p2(self):
         cfg = default_cfg(w2_width_us=8)
@@ -190,7 +202,107 @@ class DiagnosisTests(unittest.TestCase):
         self.assertIn("0.48", str(sim["failure"]["window_overrun_us"]))
 
 
-class ValidationTests(unittest.TestCase):
+class ActualSendRuleTests(unittest.TestCase):
+    """实发规则：赶不上本口窗尾不发出；第一口未发时第二口标为未收到。"""
+
+    def test_hop2_blocked_when_frame_would_miss_window(self):
+        cfg = default_cfg()
+        sim = simulate(cfg, 142)  # 窗 [142,202]，试算发完 202.48
+        self.assertFalse(sim["feasible"])
+        self.assertEqual(sim["chain"]["fail_mode"], "hop2_blocked")
+        h2 = sim["chain"]["hop2"]
+        self.assertTrue(sim["chain"]["hop1"]["sent"])
+        self.assertTrue(h2["received"])
+        self.assertFalse(h2["sent"])
+        self.assertIsNone(h2["actual_tx_start_us"])
+        self.assertIsNone(h2["actual_tx_end_us"])
+        p1, p2 = sim["ports"]
+        self.assertTrue(p1["control"]["sent"])
+        self.assertEqual(p2["control"]["status"], "blocked_window")
+        self.assertFalse(p2["control"]["sent"])
+        # 试算字段仍沿用原含义：控制帧若发出会在 192.24 开始、202.48 发完
+        self.assertAlmostEqual(p2["control"]["tx_start_us"], 192.24)
+        self.assertAlmostEqual(p2["control"]["tx_end_us"], 202.48)
+        self.assertAlmostEqual(p2["control"]["window_miss_us"], 0.48)
+        # 时间轴片段不再包含第二口控制帧的实发条
+        kinds = [s["kind"] for s in p2["segments"]]
+        self.assertNotIn("control", kinds)
+        self.assertIn("control", [s["kind"] for s in p1["segments"]])
+        # 失败诊断：第二口未发出，附带的演练也遵循同一实发规则
+        f = sim["failure"]
+        self.assertEqual(f["frame_id"], "CTRL@P2")
+        self.assertEqual(f["send_status"], "blocked_window")
+        self.assertFalse(f["sent"])
+        self.assertTrue(f["hop1_sent"])
+        self.assertTrue(f["hop2_received"])
+        self.assertFalse(f["hop2_sent"])
+        self.assertIsNone(f["actual_tx_end_us"])
+
+    def test_hop1_blocked_marks_hop2_not_received(self):
+        # 第一口窗宽 8 us < 10.24 us：本口不发出，第二口收不到。
+        cfg = default_cfg(w1_width_us=8)
+        sim = simulate(cfg, 190)
+        self.assertFalse(sim["feasible"])
+        self.assertEqual(sim["chain"]["fail_mode"], "hop1_blocked")
+        h1, h2 = sim["chain"]["hop1"], sim["chain"]["hop2"]
+        self.assertFalse(h1["sent"])
+        self.assertIsNone(h1["actual_tx_start_us"])
+        self.assertIsNone(h1["actual_tx_end_us"])
+        self.assertFalse(h2["received"])
+        self.assertFalse(h2["sent"])
+        self.assertIsNone(h2["actual_tx_start_us"])
+        p1, p2 = sim["ports"]
+        self.assertEqual(p1["control"]["status"], "blocked_window")
+        self.assertEqual(p2["control"]["status"], "not_received")
+        self.assertFalse(p2["control"]["received"])
+        self.assertFalse(p2["control"]["sent"])
+        self.assertEqual(sim["failure"]["send_status"], "hop1_blocked")
+        self.assertFalse(sim["failure"]["hop2_received"])
+        kinds2 = [s["kind"] for s in p2["segments"]]
+        self.assertNotIn("control", kinds2)
+        self.assertNotIn("control", [s["kind"] for s in p1["segments"]])
+
+    def test_late_but_both_hops_sent_keeps_real_timeline(self):
+        # t2=240：窗 [240,300]，两跳都能在窗内发完，仅端到端迟到（250.24 > 250）
+        cfg = default_cfg()
+        sim = simulate(cfg, 240)
+        self.assertFalse(sim["feasible"])
+        self.assertEqual(sim["chain"]["fail_mode"], "late")
+        self.assertTrue(sim["chain"]["hop1"]["sent"])
+        self.assertTrue(sim["chain"]["hop2"]["sent"])
+        self.assertAlmostEqual(sim["chain"]["hop2"]["actual_tx_start_us"], 240)
+        self.assertAlmostEqual(sim["chain"]["hop2"]["actual_tx_end_us"], 250.24)
+        self.assertAlmostEqual(sim["chain"]["actual_completion_us"], 250.24)
+        self.assertGreater(sim["chain"]["actual_completion_us"],
+                           sim["chain"]["e2e_deadline_us"])
+        kinds = [s["kind"] for p in sim["ports"] for s in p["segments"]]
+        self.assertEqual(kinds.count("control"), 2)
+        f = sim["failure"]
+        self.assertEqual(f["timeout_kind"], "deadline")
+        self.assertTrue(f["sent"])
+        self.assertEqual(f["window_overrun_us"], 0)
+        self.assertIn("超过端到端时限", "；".join(f["reasons"]))
+
+    def test_ordinary_schedule_unchanged_by_control_block(self):
+        # 控制帧未发出不改变普通帧原有排队规则（仍只在控制窗外发送）。
+        cfg = default_cfg()
+        ok = simulate(cfg, 190)
+        blocked = simulate(cfg, 142)
+        for ok_port, bad_port in zip(ok["ports"], blocked["ports"]):
+            if ok_port["port"] == 1:
+                # 第一口窗同为 [180,220]，普通帧时序完全一致
+                self.assertEqual(ok_port["ordinary"], bad_port["ordinary"])
+            else:
+                # 第二口窗 [142,202] 比 [190,250] 提前，保护带仍在窗沿生效
+                for o in bad_port["ordinary"]:
+                    if o["status"] != "sent":
+                        continue
+                    ws = bad_port["window"]["start_us"]
+                    we = bad_port["window"]["end_us"]
+                    self.assertTrue(o["end_us"] <= ws + 1e-9
+                                    or o["start_us"] >= we - 1e-9)
+
+
     def test_window_outside_period_rejected(self):
         with self.assertRaises(ConfigError) as cm:
             parse_config({**DEFAULT_CONFIG, "w1_start_us": 990, "w1_width_us": 40})

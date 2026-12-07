@@ -124,12 +124,16 @@
     </div>
 
     <div id="chain-card" class="card" hidden>
-      <div class="card-head"><h2>两跳控制帧发帧时序</h2>
-        <span class="card-tag">同一控制帧 · 存储转发</span>
+      <div class="card-head"><h2>两跳控制帧实发时序</h2>
+        <span class="card-tag">同一控制帧 · 存储转发 · 赶不上窗尾不发</span>
       </div>
       <div id="chain-flow" class="chain-flow"></div>
       <div id="chain-strip" class="chain-strip"></div>
       <div id="chain-checks" class="checks"></div>
+      <details id="trial-detail" class="trial-details">
+        <summary>展开同一轮试算起止与超限量（默认视图为实发时序）</summary>
+        <div id="trial-detail-body"></div>
+      </details>
     </div>
 
     <div id="gantt-card" class="card" hidden>

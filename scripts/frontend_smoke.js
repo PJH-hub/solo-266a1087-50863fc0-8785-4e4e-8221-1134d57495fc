@@ -93,7 +93,8 @@ async function main() {
         document.querySelectorAll(".gantt-ordinary-bar").length === 25,
         `actual=${document.querySelectorAll(".gantt-ordinary-bar").length}`);
   check("普通帧明细表 25 行",
-        document.querySelectorAll("table.data tbody tr").length === 25);
+        document.querySelectorAll("table.data:not(.trial-table) tbody tr").length === 25,
+        `actual=${document.querySelectorAll("table.data:not(.trial-table) tbody tr").length}`);
   check("内置流量目录 25 帧",
         document.querySelectorAll(".catalog-table tbody tr").length === 25);
   check("保护带事件已渲染（O1-04 等待 90）",
@@ -118,6 +119,27 @@ async function main() {
         diag.slice(0, 220));
   check("失败横幅变红",
         document.querySelector("#verdict-banner").classList.contains("banner-bad"));
+  check("t2=142 横幅说明第二口未发出",
+        document.querySelector("#verdict-banner").textContent.includes("未发出"),
+        document.querySelector("#verdict-banner").textContent
+          .replace(/\s+/g, " ").slice(0, 160));
+  check("t2=142 两跳条未画第二口控制帧实发条",
+        document.querySelectorAll(".strip-ctrl").length === 1,
+        `strip-ctrl=${document.querySelectorAll(".strip-ctrl").length}`);
+  check("t2=142 实发序条标出第二口未发出",
+        document.querySelector("#chain-strip").textContent.includes("未发出"),
+        document.querySelector("#chain-strip").textContent
+          .replace(/\s+/g, " ").slice(0, 160));
+  check("t2=142 甘特图仅 1 条控制帧实发条",
+        document.querySelectorAll(".gantt-control-bar").length === 1,
+        `gantt-control-bar=${document.querySelectorAll(".gantt-control-bar").length}`);
+  check("t2=142 甘特图标出 CTRL@P2 未发出",
+        document.querySelector("#gantts").textContent.includes("未发出"));
+  check("试算明细折叠区已渲染",
+        !!document.querySelector("#trial-detail")
+        && document.querySelector("#trial-detail-body").textContent.includes("试算"));
+  check("试算明细默认折叠",
+        !document.querySelector("#trial-detail").open);
 
   // 3) 点击区间终点按钮 t=239 → 恢复成功
   const endBtn = document.querySelector('#feasible-ranges .mini-btn[data-t="239"]');
@@ -132,7 +154,52 @@ async function main() {
   check("选中按钮高亮",
         !!document.querySelector('.range-actions .mini-btn.active[data-t="239"]'));
 
-  // 4) 提交越界参数（period=0）→ 表单错误提示。
+  // 4) 帧已发完但迟到：t2=240 → 黄色横幅、两跳实发条都在
+  document.querySelector("#t2_us").value = "240";
+  document.querySelector("#btn-simulate").click();
+  await waitFor(() =>
+    document.querySelector("#verdict-banner").classList.contains("banner-warn")
+    && document.querySelector("#verdict-banner").textContent.includes("迟到"),
+    15000, "t2=240 迟到横幅");
+  await sleep(150);
+  check("t2=240 横幅为黄色“迟到”态",
+        document.querySelector("#verdict-banner").classList.contains("banner-warn"),
+        document.querySelector("#verdict-banner").textContent
+          .replace(/\s+/g, " ").slice(0, 160));
+  check("t2=240 两跳控制帧实发条都在（strip=2）",
+        document.querySelectorAll(".strip-ctrl").length === 2,
+        `strip-ctrl=${document.querySelectorAll(".strip-ctrl").length}`);
+  check("t2=240 甘特图控制帧实发条 2 条",
+        document.querySelectorAll(".gantt-control-bar").length === 2);
+  check("t2=240 诊断卡报端到端超时",
+        document.querySelector("#diagnosis-card").textContent.includes("超过端到端时限")
+        || document.querySelector("#diagnosis-card").textContent.includes("超时限"));
+
+  // 5) 第一口拦帧：W₁=8 → 第二口标为未收到、无实发条
+  document.querySelector("#w1_width_us").value = "8";
+  document.querySelector("#t2_us").value = "190";
+  document.querySelector("#btn-simulate").click();
+  await waitFor(() => {
+    const d = document.querySelector("#diagnosis-card");
+    return d && !d.hidden && d.textContent.includes("CTRL@P1");
+  }, 15000, "第一口拦帧诊断");
+  await sleep(150);
+  check("第一口拦帧诊断点名 CTRL@P1",
+        document.querySelector("#diagnosis-card").textContent.includes("CTRL@P1"));
+  check("第一口拦帧横幅说明第二口未收到",
+        document.querySelector("#verdict-banner").textContent.includes("未收到"),
+        document.querySelector("#verdict-banner").textContent
+          .replace(/\s+/g, " ").slice(0, 160));
+  check("第一口拦帧无任何控制帧实发条",
+        document.querySelectorAll(".strip-ctrl").length === 0
+        && document.querySelectorAll(".gantt-control-bar").length === 0,
+        `strip=${document.querySelectorAll(".strip-ctrl").length} `
+        + `gantt=${document.querySelectorAll(".gantt-control-bar").length}`);
+  check("第一口拦帧实发条标出第二口未收到",
+        document.querySelector("#chain-strip").textContent.includes("未收到"));
+  document.querySelector("#w1_width_us").value = "40";
+
+  // 6) 提交越界参数（period=0）→ 表单错误提示。
   //    注：type=number 输入在 jsdom/浏览器中赋 "abc" 会被值清洗为空串，
   //    非整数解析路径已由 tests/test_engine.py 与 HTTP 测试覆盖。
   document.querySelector("#period_us").value = "0";

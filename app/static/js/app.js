@@ -124,47 +124,87 @@ function setBusy(btn, busy, label) {
 
 /* ---------------- 渲染：总览横幅 ---------------- */
 
-function renderBanner(sim, solveInfo) {
+function renderBanner(sim) {
   const banner = $("#verdict-banner");
-  banner.classList.remove("banner-loading", "banner-ok", "banner-bad");
+  banner.classList.remove("banner-loading", "banner-ok", "banner-bad", "banner-warn");
   const chain = sim.chain;
   const h2 = chain.hop2;
+  const mode = chain.fail_mode;
 
   if (sim.feasible) {
     banner.classList.add("banner-ok");
-    const rec = solveInfo && solveInfo.recommended_t2_us != null
-      ? solveInfo.recommended_t2_us : sim.t2_us;
-    const isRec = solveInfo && sim.t2_us === solveInfo.recommended_t2_us;
     banner.innerHTML = `
       <div class="banner-title">
         <span>✔ 试配成功：第二口开窗时刻可守住端到端时限</span>
       </div>
       <div class="banner-sub">
         当前演练 t₂ = <span class="big-t2">${sim.t2_us}</span> µs
-        ${isRec ? "（求解器推荐时刻）" : "（手动/区间选择时刻）"}
         ｜第二口窗 [${fmt(h2.window_start_us, 0)}, ${fmt(h2.window_end_us, 0)}] µs，
-        控制帧 ${fmt(h2.control_tx_start_us)}→${fmt(h2.control_tx_end_us)} µs 发完
+        控制帧实发 ${fmt(h2.actual_tx_start_us)}→${fmt(h2.actual_tx_end_us)} µs 发完
       </div>
       <div class="banner-meta">
-        <span class="meta-item">端到端完成 <b>${fmt(chain.e2e_completion_us)} µs</b></span>
+        <span class="meta-item">端到端完成 <b>${fmt(chain.actual_completion_us)} µs</b></span>
         <span class="meta-item">时限 D <b>${fmt(chain.e2e_deadline_us)} µs</b></span>
         <span class="meta-item">时限余量 <b style="color:var(--ok)">${fmt(chain.e2e_slack_us)} µs</b></span>
         <span class="meta-item">第二口窗余量 <b>${fmt(h2.window_slack_us)} µs</b></span>
-        ${solveInfo ? `<span class="meta-item">可行时刻 <b>${solveInfo.feasible_count}</b> 个（整 µs）</span>` : ""}
       </div>`;
-  } else {
+    return;
+  }
+
+  if (mode === "hop1_blocked") {
     banner.classList.add("banner-bad");
-    const f = sim.failure || {};
     banner.innerHTML = `
       <div class="banner-title">
-        <span>✘ 本次试配无解 / 超时：<span class="diag-frame" style="font-size:13px">${f.frame_id || "控制帧"}</span>
-        在 t₂=${f.trial_t2_us ?? sim.t2_us} µs 的试配中超时</span>
+        <span>✘ 本次试配无解：<span class="diag-frame" style="font-size:13px">CTRL@P1</span>
+        赶不上第一口窗尾，未发出</span>
       </div>
-      <div class="banner-sub">${escapeHtml(f.detail || "存在约束未满足，详见诊断卡。")}</div>
+      <div class="banner-sub">
+        第一口控制帧按试算需到 ${fmt(chain.hop1.control_tx_end_us)} µs 才发完，
+        晚于第一口窗尾 ${fmt(chain.hop1.window_end_us)} µs
+        （超窗 ${fmt(chain.hop1.control_tx_end_us - chain.hop1.window_end_us)} µs）；
+        按规则本口不发出该帧，第二口标为<b>未收到</b>，不绘制第二口控制帧实发条。
+      </div>
       <div class="banner-meta">
-        <span class="meta-item">实际发完 <b style="color:var(--bad)">${fmt(f.actual_end_us ?? chain.hop2.control_tx_end_us)} µs</b></span>
-        ${f.overrun_us != null ? `<span class="meta-item">最大超时 <b style="color:var(--bad)">${fmt(f.overrun_us)} µs</b></span>` : ""}
+        <span class="meta-item">第一口实发 <b style="color:var(--bad)">未发出</b></span>
+        <span class="meta-item">第二口控制帧 <b style="color:var(--bad)">未收到</b></span>
         <span class="meta-item">时限 <b>${fmt(chain.e2e_deadline_us)} µs</b></span>
+      </div>`;
+  } else if (mode === "hop2_blocked") {
+    banner.classList.add("banner-bad");
+    const over = h2.control_tx_end_us - h2.window_end_us;
+    banner.innerHTML = `
+      <div class="banner-title">
+        <span>✘ 本次试配无解：<span class="diag-frame" style="font-size:13px">CTRL@P2</span>
+        赶不上第二口窗尾，未发出</span>
+      </div>
+      <div class="banner-sub">
+        第一口已于 ${fmt(chain.hop1.actual_tx_end_us)} µs 实发完；
+        第二口控制帧若照试算发出要 ${fmt(h2.control_tx_end_us)} µs 才发完，
+        晚于第二口窗尾 ${fmt(h2.window_end_us)} µs（超窗 ${fmt(over)} µs）。
+        按“赶不上本口窗尾就不发”，第二口本次<b>未发出</b>该控制帧。
+      </div>
+      <div class="banner-meta">
+        <span class="meta-item">第一口实发完 <b>${fmt(chain.hop1.actual_tx_end_us)} µs</b></span>
+        <span class="meta-item">第二口实发 <b style="color:var(--bad)">未发出</b></span>
+        <span class="meta-item">试算超窗 <b style="color:var(--bad)">+${fmt(over)} µs</b></span>
+      </div>`;
+  } else {  // late：两口都实发完，只是超过端到端时限
+    banner.classList.add("banner-warn");
+    const late = chain.actual_completion_us - chain.e2e_deadline_us;
+    banner.innerHTML = `
+      <div class="banner-title">
+        <span>⚠ 两跳均已实发，但迟到：超过端到端时限 ${fmt(late)} µs</span>
+      </div>
+      <div class="banner-sub">
+        第一口 ${fmt(chain.hop1.actual_tx_start_us)}→${fmt(chain.hop1.actual_tx_end_us)} µs、
+        第二口 ${fmt(h2.actual_tx_start_us)}→${fmt(h2.actual_tx_end_us)} µs
+        均已在各自控制窗内发完（未超窗）；第二口实发完
+        ${fmt(chain.actual_completion_us)} µs 晚于时限 D=${fmt(chain.e2e_deadline_us)} µs。
+      </div>
+      <div class="banner-meta">
+        <span class="meta-item">两跳实发完 <b>${fmt(chain.actual_completion_us)} µs</b></span>
+        <span class="meta-item">时限 D <b>${fmt(chain.e2e_deadline_us)} µs</b></span>
+        <span class="meta-item">超时限 <b style="color:var(--bad)">+${fmt(late)} µs</b></span>
       </div>`;
   }
 }
@@ -180,28 +220,46 @@ function renderDiagnosis(failure) {
   const card = $("#diagnosis-card");
   if (!failure) { card.hidden = true; card.innerHTML = ""; return; }
   card.hidden = false;
+  const statusText = {
+    hop1_blocked: "第一口未发出（第二口未收到）",
+    blocked_window: "第二口未发出（赶不上窗尾）",
+    sent: "两跳均已实发（仅迟到）",
+  }[failure.send_status] || "—";
+  const isLate = failure.send_status === "sent";
   const cells = [];
   if (failure.trial_t2_us != null)
     cells.push(["本次试配 t₂", `${failure.trial_t2_us} µs`]);
+  cells.push(["实发状态", statusText]);
   if (failure.window_end_us != null)
     cells.push(["第二口窗尾", `${fmt(failure.window_end_us)} µs`]);
   if (failure.limit_us != null)
     cells.push([failure.limit_name || "限制", `${fmt(failure.limit_us)} µs`]);
   if (failure.deadline_us != null)
     cells.push(["端到端时限", `${fmt(failure.deadline_us)} µs`]);
-  if (failure.actual_start_us != null)
-    cells.push(["控制帧开始", `${fmt(failure.actual_start_us)} µs`]);
-  if (failure.actual_end_us != null)
-    cells.push(["控制帧发完", `${fmt(failure.actual_end_us)} µs`]);
+  if (isLate) {
+    if (failure.actual_tx_start_us != null)
+      cells.push(["第二口实发开始", `${fmt(failure.actual_tx_start_us)} µs`]);
+    if (failure.actual_tx_end_us != null)
+      cells.push(["第二口实发完", `${fmt(failure.actual_tx_end_us)} µs`]);
+  } else {
+    if (failure.actual_start_us != null)
+      cells.push(["试算开始", `${fmt(failure.actual_start_us)} µs`]);
+    if (failure.actual_end_us != null)
+      cells.push(["试算发完", `${fmt(failure.actual_end_us)} µs`]);
+    if (failure.actual_tx_start_us != null)
+      cells.push(["第二口实发开始", `${fmt(failure.actual_tx_start_us)} µs`]);
+    if (failure.actual_tx_end_us != null)
+      cells.push(["第二口实发完", `${fmt(failure.actual_tx_end_us)} µs`]);
+  }
   if (failure.window_overrun_us)
-    cells.push(["超窗量", `+${fmt(failure.window_overrun_us)} µs`]);
+    cells.push(["试算超窗量", `+${fmt(failure.window_overrun_us)} µs`]);
   if (failure.deadline_overrun_us)
-    cells.push(["超时限量", `+${fmt(failure.deadline_overrun_us)} µs`]);
+    cells.push(["试算超时限量", `+${fmt(failure.deadline_overrun_us)} µs`]);
   if (failure.overrun_us != null && !failure.window_overrun_us && !failure.deadline_overrun_us)
     cells.push(["超时量", `+${fmt(failure.overrun_us)} µs`]);
 
   card.innerHTML = `
-    <h2>⚠ 超时控制帧定位（一次试配）</h2>
+    <h2>${isLate ? "⚠ 控制帧迟到定位（一次试配）" : "⚠ 超时控制帧定位（一次试配）"}</h2>
     <div style="font-size:13.5px">
       超时帧：<span class="diag-frame">${escapeHtml(failure.frame_id)}</span>
       <span style="margin-left:8px;color:var(--ink-soft)">${escapeHtml(failure.frame_name || "")}</span>
@@ -267,69 +325,142 @@ function renderChain(sim) {
   const c = sim.chain;
   const h1 = c.hop1, h2 = c.hop2, b = c.between_hops;
 
-  const hopBlock = (h, idx) => `
-    <div class="hop-block">
+  const sentPill = (h, idx) => {
+    if (idx === 2 && !h.received)
+      return `<span class="pill bad">未收到（第一口未发出）</span>`;
+    if (h.sent)
+      return `<span class="pill ok">窗内已发出 ✓</span>`;
+    return `<span class="pill bad">未发出（赶不上窗尾）</span>`;
+  };
+
+  const hopBlock = (h, idx) => {
+    const actual = h.sent
+      ? `${fmt(h.actual_tx_start_us)} – ${fmt(h.actual_tx_end_us)} µs`
+      : (idx === 2 && !h.received ? "未收到，无发送" : "未发出，无发送");
+    const slackOk = h.window_slack_us >= 0;
+    return `
+    <div class="hop-block ${h.sent ? "" : "hop-block-blocked"}">
       <h3>第${idx === 1 ? "一" : "二"}口 · ${idx === 1 ? "交换机 1 出口" : "交换机 2 出口"}</h3>
       <div class="hop-rate">速率 R${idx} = ${fmt(h.rate_mbps)} Mbps</div>
       <div class="hop-times">
         <div class="time-cell"><div class="k">控制窗 [起, 止] µs</div>
           <div class="v">${fmt(h.window_start_us, 0)} – ${fmt(h.window_end_us, 0)}</div></div>
-        <div class="time-cell ctrl"><div class="k">控制帧发送 [起, 完] µs</div>
-          <div class="v">${fmt(h.control_tx_start_us)} – ${fmt(h.control_tx_end_us)}</div></div>
+        <div class="time-cell ctrl"><div class="k">控制帧实发 [起, 完] µs</div>
+          <div class="v ${h.sent ? "" : "v-blocked"}">${actual}</div></div>
       </div>
       <div class="slack-row">
-        <span class="pill ${h.fits_window ? "ok" : "bad"}">${h.fits_window ? "窗内发完 ✓" : "超出控制窗 ✘"}</span>
+        ${sentPill(h, idx)}
         <span class="pill info">帧时长 ${fmt(h.control_duration_us)} µs</span>
-        <span class="pill ${h.window_slack_us >= 0 ? "ok" : "bad"}">窗余量 ${fmt(h.window_slack_us)} µs</span>
-        ${idx === 2 ? `<span class="pill ${h.meets_deadline ? "ok" : "bad"}">${h.meets_deadline ? "满足时限 ✓" : "超时限 ✘"}</span>
+        <span class="pill ${slackOk ? "ok" : "bad"}">窗余量 ${fmt(h.window_slack_us)} µs</span>
+        ${idx === 2 && h.sent ? `<span class="pill ${h.meets_deadline ? "ok" : "bad"}">${h.meets_deadline ? "满足时限 ✓" : "超时限 ✘"}</span>
           <span class="pill info">时限余量 ${fmt(h.deadline_slack_us)} µs</span>` : ""}
       </div>
     </div>`;
+  };
 
   $("#chain-flow").innerHTML = `
     ${hopBlock(h1, 1)}
     <div class="chain-arrow">
       <div class="arrow-line"></div>
-      <div class="arrow-label">控制帧第一口发全 → 存储转发<br>
+      <div class="arrow-label">${h1.sent
+        ? "控制帧第一口发全 → 存储转发<br>"
+        : "第一口未发出，控制帧未进入下一跳<br>"}
         固定转发/传播 <span class="arrow-delay">${fmt(b.fwd_delay_us)} µs</span><br>
-        第二口就绪 <span class="arrow-delay">${fmt(b.port2_ready_us)} µs</span></div>
+        第二口就绪 <span class="arrow-delay">${fmt(b.port2_ready_us)} µs</span>
+        ${b.received ? "" : "（未收到）"}</div>
     </div>
     ${hopBlock(h2, 2)}`;
 
-  // 检查项
-  const checks = sim.checks;
+  // 检查项（按实发规则）
   const labels = {
-    hop1_window_fit: "第一口控制帧在窗内发完",
-    hop2_window_fit: "第二口控制帧在窗内发完",
+    hop1_sent: "第一口控制帧在窗内发出",
+    hop2_received: "第二口收到该控制帧",
+    hop2_sent: "第二口控制帧在窗内发出",
     e2e_deadline_met: "端到端时限满足",
-    store_forward_respected: "收全后才进下一跳",
+  };
+  const checks = {
+    hop1_sent: h1.sent,
+    hop2_received: h2.received,
+    hop2_sent: h2.sent,
+    e2e_deadline_met: h2.sent && h2.meets_deadline,
   };
   $("#chain-checks").innerHTML = Object.entries(labels).map(([k, label]) =>
     `<span class="check-item ${checks[k] ? "pass" : "fail"}">
        <span class="check-icon">${checks[k] ? "✓" : "✕"}</span>${label}</span>`).join("");
 
+  renderTrialDetail(sim);
   renderChainStrip(c);
 }
 
+/* 同一轮试算的起止与超限量（默认折叠，供网管核对模型数值）。 */
+function renderTrialDetail(sim) {
+  const c = sim.chain;
+  const h1 = c.hop1, h2 = c.hop2, f = sim.failure;
+  const rows = [
+    ["第一口试算发送", `${fmt(h1.control_tx_start_us)} – ${fmt(h1.control_tx_end_us)} µs`,
+      `${h1.fits_window ? "窗内" : "超窗 " + fmt(h1.control_tx_end_us - h1.window_end_us) + " µs"}`],
+    ["第二口试算发送", h2.received
+      ? `${fmt(h2.control_tx_start_us)} – ${fmt(h2.control_tx_end_us)} µs`
+      : "未收到该控制帧",
+      h2.received
+        ? `${h2.fits_window ? "窗内" : "超窗 " + fmt(h2.control_tx_end_us - h2.window_end_us) + " µs"}；` +
+          `相对时限 ${h2.meets_deadline ? "余 " + fmt(h2.deadline_slack_us) : "超 " + fmt(-h2.deadline_slack_us)} µs`
+        : "—"],
+    ["试算端到端完成", h1.sent && h2.received
+      ? `${fmt(c.e2e_completion_us)} µs / 时限 ${fmt(c.e2e_deadline_us)} µs`
+      : "—（控制帧未进入下一跳）",
+      h1.sent && h2.received
+        ? `${c.e2e_slack_us >= 0 ? "余 " + fmt(c.e2e_slack_us) : "超 " + fmt(-c.e2e_slack_us)} µs`
+        : "—"],
+  ];
+  if (f) {
+    if (f.window_overrun_us) rows.push(["试算超窗量", `+${fmt(f.window_overrun_us)} µs`, ""]);
+    if (f.deadline_overrun_us) rows.push(["试算超时限量", `+${fmt(f.deadline_overrun_us)} µs`, ""]);
+  }
+  $("#trial-detail-body").innerHTML = `
+    <div class="table-wrap">
+      <table class="data trial-table">
+        <thead><tr><th>项目</th><th>试算区间 / 数值</th><th>判定</th></tr></thead>
+        <tbody>${rows.map(([k, v, n]) => `<tr><td class="note-cell">${escapeHtml(k)}</td>
+          <td>${escapeHtml(v)}</td><td class="note-cell">${escapeHtml(n)}</td></tr>`).join("")}</tbody>
+      </table>
+    </div>
+    <p class="hint">试算值是模型按到达与窗沿求得的发送起止；实发时序中，赶不上本口窗尾的控制帧不发出。
+    未发出/未收到不改变普通帧的原有排队规则（普通帧仍只在控制窗外发送）。</p>`;
+}
+
+/* 实发时序条：只绘制真正发出的控制帧；未发出/未收到只画控制窗与限位。 */
 function renderChainStrip(c) {
   const rawMax = Math.max(c.period_us, c.e2e_deadline_us,
-    c.hop1.window_end_us, c.hop2.window_end_us, c.hop2.control_tx_end_us);
+    c.hop1.window_end_us, c.hop2.window_end_us,
+    ...(c.hop1.actual_tx_end_us != null ? [c.hop1.actual_tx_end_us] : []),
+    ...(c.hop2.actual_tx_end_us != null ? [c.hop2.actual_tx_end_us] : []));
   const { max: axisMax, step } = niceAxisMax(rawMax);
   const pct = t => (Number(t) / axisMax) * 100;
 
-  const lane = (h, idx, withDeadline) => `
+  const lane = (h, idx, withDeadline) => {
+    const label = idx === 2 && !h.received
+      ? "未收到"
+      : (h.sent ? "已发出" : "未发出");
+    const marker = h.sent ? "" :
+      `<span class="strip-blocked" style="left:${Math.min(pct(h.window_end_us), 99)}%">${label}</span>`;
+    const bar = h.sent
+      ? `<div class="strip-ctrl" style="left:${pct(h.actual_tx_start_us)}%;width:${Math.max(pct(h.actual_tx_end_us) - pct(h.actual_tx_start_us), 0.6)}%"
+             title="实发 ${fmt(h.actual_tx_start_us)} → ${fmt(h.actual_tx_end_us)} µs"></div>`
+      : "";
+    return `
     <div class="strip-lane">
       <div class="strip-label">CTRL@P${idx}<br><span style="font-weight:400">${idx === 1 ? "第一口" : "第二口"}</span></div>
-      <div class="strip-track">
+      <div class="strip-track ${h.sent ? "" : "strip-track-blocked"}">
         <div class="strip-window" style="left:${pct(h.window_start_us)}%;width:${Math.max(pct(h.window_end_us) - pct(h.window_start_us), 0.4)}%">
           ${pct(h.window_end_us) - pct(h.window_start_us) > 7 ? `窗 ${fmt(h.window_start_us, 0)}–${fmt(h.window_end_us, 0)}` : ""}
         </div>
-        <div class="strip-ctrl" style="left:${pct(h.control_tx_start_us)}%;width:${Math.max(pct(h.control_tx_end_us) - pct(h.control_tx_start_us), 0.6)}%"
-             title="控制帧 ${fmt(h.control_tx_start_us)} → ${fmt(h.control_tx_end_us)} µs"></div>
+        ${bar}${marker}
         ${withDeadline ? `<div class="gantt-deadline" style="left:${pct(c.e2e_deadline_us)}%"
              title="端到端时限 D=${fmt(c.e2e_deadline_us)} µs"><span class="gd-label">D=${fmt(c.e2e_deadline_us)}</span></div>` : ""}
       </div>
     </div>`;
+  };
 
   const ticks = [];
   for (let t = 0; t <= axisMax + 1e-9; t += step) {
@@ -400,14 +531,27 @@ function renderGantts(sim) {
       track.appendChild(dl);
     }
 
-    // 控制帧条
+    // 控制帧条：只画实发；未发出/未收到由底带上的标记说明。
     const ctrl = port.control;
-    const cb = el("div", "gantt-bar gantt-control-bar");
-    cb.style.left = `${(ctrl.tx_start_us / axisMax) * 100}%`;
-    cb.style.width = `${Math.max(((ctrl.tx_end_us - ctrl.tx_start_us) / axisMax) * 100, 0.5)}%`;
-    cb.title = `${ctrl.id} 控制帧 ${ctrl.length_bytes}B @ ${fmt(ctrl.rate_mbps)}Mbps\n发送 ${ctrl.tx_start_us} → ${ctrl.tx_end_us} µs（时长 ${fmt(ctrl.duration_us)}）\n窗内余量 ${fmt(ctrl.window_slack_us)} µs`;
-    cb.innerHTML = `<span class="bar-text">CTRL</span>`;
-    track.appendChild(cb);
+    if (ctrl.sent) {
+      const cb = el("div", "gantt-bar gantt-control-bar");
+      cb.style.left = `${(ctrl.actual_tx_start_us / axisMax) * 100}%`;
+      cb.style.width = `${Math.max(((ctrl.actual_tx_end_us - ctrl.actual_tx_start_us) / axisMax) * 100, 0.5)}%`;
+      cb.title = `${ctrl.id} 控制帧 ${ctrl.length_bytes}B @ ${fmt(ctrl.rate_mbps)}Mbps\n` +
+        `实发 ${ctrl.actual_tx_start_us} → ${ctrl.actual_tx_end_us} µs（时长 ${fmt(ctrl.duration_us)}）\n` +
+        `窗内余量 ${fmt(ctrl.window_slack_us)} µs`;
+      cb.innerHTML = `<span class="bar-text">CTRL</span>`;
+      track.appendChild(cb);
+    } else {
+      const mark = el("div", "gantt-blocked-mark");
+      mark.style.left = `${Math.min((ctrl.window_end_us / axisMax) * 100, 98)}%`;
+      mark.textContent = ctrl.status === "not_received"
+        ? `${ctrl.id} 未收到` : `${ctrl.id} 未发出`;
+      mark.title = ctrl.status === "not_received"
+        ? "第一口未发出控制帧，第二口未收到，本口没有控制帧实发区间"
+        : `控制帧若照试算发出，到 ${ctrl.tx_end_us} µs 才发完，超过本口窗尾 ${ctrl.window_end_us} µs，按规则不发出`;
+      track.appendChild(mark);
+    }
 
     // 普通帧条
     port.ordinary.forEach((o, oi) => {
@@ -524,7 +668,7 @@ function renderCatalog(traffic) {
 
 function renderSimulation(sim, solveInfo) {
   selectedT2 = sim.t2_us;
-  renderBanner(sim, solveInfo || null);
+  renderBanner(sim);
   renderDiagnosis(sim.failure);
   renderChain(sim);
   renderGantts(sim);

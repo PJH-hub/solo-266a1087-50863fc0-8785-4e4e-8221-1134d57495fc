@@ -6,6 +6,12 @@
 开窗时刻、两跳控制帧发帧时序，以及内置普通帧（各口长短不一）的发送时序与等待时间；
 无解时在一次最小违规试配中指出**具体超时的控制帧**（`CTRL@P1` / `CTRL@P2`）与超时量。
 
+页面默认展示**实发时序**：控制帧赶不上本口窗尾就不发；第一口没发时第二口标为
+“未收到”，不画第二口控制帧实发条。若两口都在各自窗内发完、只是超过端到端时限，
+仍按两跳实发时序显示（黄色“迟到”横幅）并报超时。同一轮试算的发送起止与超限量
+收在“展开同一轮试算起止与超限量”折叠区（网管可核对模型数值）。普通帧仍按原规则
+排队，只在控制窗外发送。
+
 ## 快速启动（Docker Compose，推荐）
 
 ```bash
@@ -48,18 +54,28 @@ python3 -m venv .venv                       # 若系统缺 ensurepip，可用 --
 | 高级：控制帧长 / 跳间转发时延 | 内置默认 128 B / 2 µs | 128 / 2 |
 
 默认场景的结论：可行 `t₂ ∈ [143, 239]`（共 97 个整微秒时刻），推荐 `t₂=190`。
-边界 `t₂=142` 时第二口控制帧超窗 **0.48 µs**（精确分数 12/25），页面会定位 `CTRL@P2`。
+边界 `t₂=142` 时第二口控制帧超窗 **0.48 µs**（精确分数 12/25），页面定位 `CTRL@P2`
+并说明第二口**未发出**该帧（实发条不绘制，只有试算值）。
 
 ## 模型与调度规则（与实现一一对应）
 
 1. 帧串行时长 `d = 帧长(B) × 8 ÷ 速率(Mbps)`（µs）。引擎用 `fractions.Fraction`
    精确计算，整微秒边界判定不会被浮点误差翻转；接口展示值四舍五入到 6 位小数。
 2. 周期控制帧 `CTRL` 在 t=0 就绪：
-   - 第一口从窗起点 `w₁` 开始发送，`c1_end = w₁ + d₁`，须 `c1_end ≤ w₁ + W₁`。
+   - 第一口从窗起点 `w₁` 开始发送，`c1_end = w₁ + d₁`；必须 `c1_end ≤ w₁ + W₁`，
+     **否则本口不发出该帧**（实发状态 `blocked_window`）。
    - **收全才进下一跳**（存储转发）：第二口就绪时刻
      `arr₂ = c1_end + fwd_delay`（`fwd_delay` 为链路传播+交换机处理的内置固定时延）。
-   - 第二口窗 `[t₂, t₂+W₂]`，实际起点 `c2_start = max(t₂, arr₂)`，
-     须同时满足 `c2_end = c2_start + d₂ ≤ t₂+W₂`（窗内发完整帧）与 `c2_end ≤ D`（时限）。
+     第一口未发出时第二口标为**未收到**（`not_received`）。
+   - 第二口窗 `[t₂, t₂+W₂]`，实际起点 `c2_start = max(t₂, arr₂)`；
+     若 `c2_end = c2_start + d₂ > t₂+W₂`，即**赶不上本口窗尾，不发出**；
+     只有窗内发完的控制帧再检查 `c2_end ≤ D`（时限）。
+     两口窗内发完但 `c2_end > D` 时，仍保留两跳实发时序，报“迟到”。
+   - 试算字段（`tx_start_us`/`tx_end_us`、`e2e_completion_us`、
+     `trial_t2_us`、`actual_start_us`/`actual_end_us`）沿用原含义：
+     模型按到达与窗沿求得的发送起止，即使未发出也保留，便于核对超限量；
+     实发字段（`sent`/`received`/`actual_tx_start_us`/`actual_tx_end_us` 等）
+     才表示真正发出的区间。
 3. `t₂` 扫描范围为整数 `[0, T−W₂]`（控制窗完整位于一个周期内）。
 4. 普通帧（`app/traffic.py` 内置帧表，第一口 12 帧、第二口 13 帧，
    帧长 64–1500 B 长短不一）：
@@ -83,6 +99,19 @@ python3 -m venv .venv                       # 若系统缺 ensurepip，可用 --
 `rate1_mbps/rate2_mbps/period_us/w1_start_us/w1_width_us/w2_width_us/deadline_us/t2_us`。
 参数非法返回 `400 {"ok":false,"error":"…","field":"…"}`。
 
+`/api/simulate` 的单口与链路对象除原有字段外，另给出实发视角：
+
+- `ports[i].control`：`status`（`sent`/`blocked_window`/`not_received`）、
+  `received`、`sent`、`actual_tx_start_us`、`actual_tx_end_us`、
+  `window_miss_us`、`deadline_exceeded`；
+- `chain`：`fail_mode`（`ok`/`hop1_blocked`/`hop2_blocked`/`late`）、
+  `hop1_sent`、`hop2_received`、`hop2_sent`、`actual_completion_us`；
+- `chain.hop1/hop2`：`sent`、`actual_tx_start_us`、`actual_tx_end_us`；
+  另 `segments` 只在控制帧真正发出时包含 `kind="control"` 条。
+- `failure`：`send_status`、`sent`、`hop1_sent`、`hop2_received`、`hop2_sent`；
+  原有 `trial_t2_us`、`actual_start_us`、`actual_end_us`、`window_overrun_us`、
+  `deadline_overrun_us` 等仍为**试算**含义。
+
 ```bash
 curl -s -X POST http://localhost:8000/api/solve \
   -H 'Content-Type: application/json' \
@@ -94,7 +123,7 @@ curl -s -X POST http://localhost:8000/api/solve \
 ## 测试与实测
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -v     # 27 个引擎/API 测试
+.venv/bin/python -m unittest discover -s tests -v     # 33 个引擎/API 测试
 .venv/bin/python scripts/verify_demo.py                # 两跳错窗实测 + 断言（输出留存 docs/verify_output.txt）
 .venv/bin/gunicorn --bind 127.0.0.1:8000 app:app &    # 先起服务
 .venv/bin/python scripts/http_check.py                 # 对运行中服务做真实 HTTP 实测

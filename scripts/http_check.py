@@ -102,10 +102,47 @@ def main() -> int:
           and sim["failure"]["frame_id"] == "CTRL@P2"
           and abs(sim["failure"]["window_overrun_us"] - 0.48) < 1e-6,
           f"overrun={sim['failure']['window_overrun_us']}")
+    check("t2=142 第二口实发拦截：hop2 未发出、实发区间为空",
+          not sim["chain"]["hop2"]["sent"]
+          and sim["chain"]["hop2"]["actual_tx_end_us"] is None
+          and sim["failure"]["send_status"] == "blocked_window",
+          f"status={sim['failure']['send_status']} "
+          f"actual={sim['chain']['hop2']['actual_tx_end_us']}")
+    kinds2 = [s["kind"] for s in sim["ports"][1]["segments"]]
+    check("t2=142 第二口时序片不含控制帧实发条", "control" not in kinds2,
+          f"kinds={kinds2}")
 
     status, body = post("/api/simulate", dict(DEFAULT_CONFIG, t2_us=190))
     check("POST /api/simulate t2=190 通过",
           status == 200 and body["simulation"]["feasible"])
+    check("t2=190 第二口实发区间为 [192.24, 202.48]",
+          body["simulation"]["chain"]["hop2"]["sent"]
+          and abs(body["simulation"]["chain"]["hop2"]["actual_tx_start_us"] - 192.24) < 1e-6
+          and abs(body["simulation"]["chain"]["hop2"]["actual_tx_end_us"] - 202.48) < 1e-6)
+
+    # 帧已发完但迟到：两跳都实发，只报端到端超时
+    status, body = post("/api/simulate", dict(DEFAULT_CONFIG, t2_us=240))
+    sim_late = body["simulation"]
+    check("t2=240 两跳实发但迟到：保持两跳时序并报超时",
+          status == 200 and not sim_late["feasible"]
+          and sim_late["chain"]["hop1"]["sent"]
+          and sim_late["chain"]["hop2"]["sent"]
+          and sim_late["failure"]["timeout_kind"] == "deadline"
+          and sim_late["failure"]["window_overrun_us"] == 0
+          and sim_late["failure"]["deadline_overrun_us"] > 0,
+          f"mode={sim_late['chain']['fail_mode']} "
+          f"dl_over={sim_late['failure']['deadline_overrun_us']}")
+
+    # 第一口拦帧：第二口标为未收到
+    status, body = post("/api/simulate", dict(DEFAULT_CONFIG, w1_width_us=8, t2_us=190))
+    sim_h1 = body["simulation"]
+    check("第一口拦帧：第二口标为未收到、无实发条",
+          status == 200 and sim_h1["chain"]["fail_mode"] == "hop1_blocked"
+          and not sim_h1["chain"]["hop1"]["sent"]
+          and not sim_h1["chain"]["hop2"]["received"]
+          and sim_h1["ports"][1]["control"]["status"] == "not_received"
+          and "control" not in [s["kind"] for s in sim_h1["ports"][1]["segments"]],
+          f"p2={sim_h1['ports'][1]['control']['status']}")
 
     status, body = post("/api/solve", dict(DEFAULT_CONFIG, deadline_us=190))
     r2 = body["result"]
@@ -114,6 +151,12 @@ def main() -> int:
           and r2["failure"]["frame_id"] == "CTRL@P2"
           and r2["failure"]["deadline_overrun_us"] > 0,
           f"dl_over={r2['failure']['deadline_overrun_us']} trial={r2['failure']['trial_t2_us']}")
+    check("时限收紧附带诊断演练：两口均实发、仅迟到",
+          r2["failure"]["timeout_kind"] == "deadline"
+          and r2["failure"]["sent"] and r2["failure"]["hop2_received"]
+          and r2["rehearsal"]["chain"]["fail_mode"] == "late",
+          f"trial={r2['failure']['trial_t2_us']} "
+          f"mode={r2['rehearsal']['chain']['fail_mode']}")
 
     status, body = post("/api/solve", dict(DEFAULT_CONFIG, w1_width_us=8))
     r3 = body["result"]
