@@ -1,0 +1,18 @@
+services:
+  tsn-trial:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: tsn-two-hop-window-trial:latest
+    container_name: tsn-two-hop-trial
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+    environment:
+      - PYTHONUNBUFFERED=1
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s

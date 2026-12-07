@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TSN 两跳错窗试配台 · 产线控制指令</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <div class="brand-mark">TSN</div>
+      <div>
+        <h1>两跳错窗试配台</h1>
+        <p class="subtitle">产线控制指令经两台交换机 · 为第二口选择整微秒开窗时刻，守住端到端时限</p>
+      </div>
+    </div>
+    <div class="topbar-status">
+      <span id="health-dot" class="dot dot-unknown"></span>
+      <span id="health-text">连接中…</span>
+    </div>
+  </div>
+</header>
+
+<main class="layout">
+  <!-- ===================== 左侧：参数表单 ===================== -->
+  <aside class="panel form-panel">
+    <form id="trial-form" novalidate>
+      <section class="form-section">
+        <h2>链路与周期</h2>
+        <div class="field-grid">
+          <label class="field">
+            <span>第一口速率 <em>R₁</em>（Mbps）</span>
+            <input type="number" id="rate1_mbps" name="rate1_mbps" min="1" step="any" required>
+          </label>
+          <label class="field">
+            <span>第二口速率 <em>R₂</em>（Mbps）</span>
+            <input type="number" id="rate2_mbps" name="rate2_mbps" min="1" step="any" required>
+          </label>
+          <label class="field field-full">
+            <span>共同周期 <em>T</em>（µs，整数）</span>
+            <input type="number" id="period_us" name="period_us" min="1" max="1000000" step="1" required>
+          </label>
+        </div>
+      </section>
+
+      <section class="form-section">
+        <h2>第一口控制窗（交换机 1 出口）</h2>
+        <div class="field-grid">
+          <label class="field">
+            <span>窗起点 <em>w₁</em>（µs）</span>
+            <input type="number" id="w1_start_us" name="w1_start_us" min="0" step="1" required>
+          </label>
+          <label class="field">
+            <span>窗宽 <em>W₁</em>（µs）</span>
+            <input type="number" id="w1_width_us" name="w1_width_us" min="1" step="1" required>
+          </label>
+        </div>
+        <p class="hint">控制帧须从窗起点起在窗内完整发完（存储转发后才进第二跳）。</p>
+      </section>
+
+      <section class="form-section">
+        <h2>第二口控制窗与时限（交换机 2 出口）</h2>
+        <div class="field-grid">
+          <label class="field">
+            <span>第二口窗宽 <em>W₂</em>（µs）</span>
+            <input type="number" id="w2_width_us" name="w2_width_us" min="1" step="1" required>
+          </label>
+          <label class="field">
+            <span>端到端时限 <em>D</em>（µs，自周期起点）</span>
+            <input type="number" id="deadline_us" name="deadline_us" min="1" step="any" required>
+          </label>
+          <label class="field field-full">
+            <span>手动试配开窗时刻 <em>t₂</em>（整 µs，可选）</span>
+            <input type="number" id="t2_us" name="t2_us" min="0" step="1" placeholder="留空则由求解器推荐">
+          </label>
+        </div>
+        <p class="hint">求解器扫描所有整数 t₂ ∈ [0, T−W₂]，返回全部可行时刻；也可填一个时刻单独演练。</p>
+      </section>
+
+      <details class="form-section advanced">
+        <summary>内置帧与转发假设（高级）</summary>
+        <div class="field-grid">
+          <label class="field">
+            <span>周期控制帧长（B）</span>
+            <input type="number" id="ctrl_len_bytes" name="ctrl_len_bytes" min="1" max="65535" step="1">
+          </label>
+          <label class="field">
+            <span>两跳固定转发时延（µs）</span>
+            <input type="number" id="fwd_delay_us" name="fwd_delay_us" min="0" step="any">
+          </label>
+        </div>
+        <p class="hint">默认控制帧 128 B；转发时延含链路传播与交换机处理。“收全才进下一跳”已按帧结束时刻显式约束。</p>
+      </details>
+
+      <div class="form-actions">
+        <button type="submit" id="btn-solve" class="btn btn-primary">求解可用开窗时刻</button>
+        <button type="button" id="btn-simulate" class="btn btn-secondary">演练 t₂ 时刻</button>
+        <button type="button" id="btn-reset" class="btn btn-ghost">恢复默认</button>
+      </div>
+      <div id="form-error" class="form-error" hidden></div>
+    </form>
+  </aside>
+
+  <!-- ===================== 右侧：结果 ===================== -->
+  <section class="results">
+    <div id="verdict-banner" class="banner banner-loading">
+      <div class="banner-title">正在加载默认参数并试配…</div>
+      <div class="banner-sub">首次打开会自动执行一次默认场景求解。</div>
+    </div>
+
+    <div id="diagnosis-card" class="card diagnosis" hidden></div>
+
+    <div id="messages" class="messages"></div>
+
+    <div id="feasible-card" class="card" hidden>
+      <div class="card-head">
+        <h2>可用的第二口开窗时刻</h2>
+        <span id="feasible-count" class="badge"></span>
+      </div>
+      <div id="feasible-ranges" class="range-list"></div>
+      <p class="hint" id="feasible-note"></p>
+    </div>
+
+    <div id="chain-card" class="card" hidden>
+      <div class="card-head"><h2>两跳控制帧发帧时序</h2>
+        <span class="card-tag">同一控制帧 · 存储转发</span>
+      </div>
+      <div id="chain-flow" class="chain-flow"></div>
+      <div id="chain-strip" class="chain-strip"></div>
+      <div id="chain-checks" class="checks"></div>
+    </div>
+
+    <div id="gantt-card" class="card" hidden>
+      <div class="card-head"><h2>两口发帧时序甘特图</h2>
+        <span class="card-tag">含内置普通帧 · µs 轴</span>
+      </div>
+      <div class="legend">
+        <span><i class="lg lg-window"></i>控制窗（普通帧禁入）</span>
+        <span><i class="lg lg-control"></i>周期控制帧</span>
+        <span><i class="lg lg-ordinary"></i>普通帧（非抢占）</span>
+        <span><i class="lg lg-deadline"></i>端到端时限 D</span>
+      </div>
+      <div id="gantts"></div>
+    </div>
+
+    <div id="tables-card" class="card" hidden>
+      <div class="card-head"><h2>普通帧等待时间明细</h2>
+        <span class="card-tag">FIFO · 窗前保护带 · 不可打断</span>
+      </div>
+      <div id="ordinary-tables"></div>
+    </div>
+
+    <div id="traffic-card" class="card">
+      <div class="card-head"><h2>内置演练流量与调度规则</h2></div>
+      <div id="traffic-catalog" class="traffic-catalog"><p class="hint">加载中…</p></div>
+    </div>
+
+    <footer class="page-footer">
+      <p>模型：帧时长 = 帧长(B) × 8 ÷ 速率(Mbps)（µs，Fraction 精确计算）；t₂ 按整微秒扫描；
+      普通帧仅在窗外发送、不跨窗、不抢占，放不下则提前停发并顺延。</p>
+      <p>启动：<code>docker compose up --build</code> 后访问 <code>http://localhost:8000</code>；本地开发：<code>.venv/bin/flask --app app run -p 8000</code></p>
+    </footer>
+  </section>
+</main>
+
+<noscript><div style="padding:2rem;text-align:center">本试配页需要启用 JavaScript 才能调用求解接口。</div></noscript>
+<script src="{{ url_for('static', filename='js/app.js') }}"></script>
+</body>
+</html>
